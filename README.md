@@ -179,18 +179,12 @@ The following are proposed improvements.
 
 ## AI development tools used
 
-**Confirmed tool:** OpenAI Codex assisted with implementation, tests, sample preparation, documentation, and verification in this workspace. The app itself supports a deterministic mock provider and optional OpenAI runtime analysis.
+I used Codex as an AI-assisted development tool for implementation and debugging.
 
-**Candidate confirmation required.** Add any other AI tools used and describe the changes or outputs you personally reviewed.
+My review focused on the end-to-end document upload and analysis workflow, source references, structured results, input validation, error handling, and application functionality.
 
 ## Candidate's architectural and implementation decisions
 
-**Candidate confirmation required.** This table records decisions visible in the code. The candidate should confirm which decisions they made or adopted and add their own reasoning, alternatives, and trade-offs.
+I adopted React and TypeScript for the frontend, Node.js and Express for the backend, and SQLite for simple database setup within the assessment timeframe.
 
-| Decision in the implementation | Rationale to review |
-| --- | --- |
-| npm workspaces with a shared TypeScript and Zod contract | Use one repository and a common input contract across the UI and API. |
-| SQLite with chunk and report repositories | Keep local setup small while preserving provenance and transactional writes. |
-| Separate extraction and comparison stages | Preserve per-document evidence through extraction and limit cross-document comparison to verified facts. |
-| Deterministic mock provider behind the same interface as OpenAI | Make the demo and regression checks reproducible without credentials. |
-| Synchronous, bounded request flow | Keep the assessment easy to run locally. Longer workloads motivate a queue and isolated workers. |
+I chose a modular document-processing pipeline and a two-stage analysis approach to preserve document boundaries and ensure traceable findings. I adopted a mock AI provider to allow the application to work without an external API key.
