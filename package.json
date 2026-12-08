@@ -1,0 +1,30 @@
+{
+  "name": "multi-document-intelligence-workbench",
+  "private": true,
+  "workspaces": [
+    "shared",
+    "frontend",
+    "backend"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "dev": "npm run typecheck && concurrently -k -n api,web,shared \"npm run dev:api\" \"npm run dev:web\" \"tsc -b shared --watch\"",
+    "dev:api": "npm run dev -w backend",
+    "dev:web": "npm run dev -w frontend",
+    "test": "vitest run backend/src",
+    "typecheck": "tsc -b",
+    "build": "npm run typecheck && npm run build -w frontend",
+    "lint": "eslint .",
+    "pretest": "tsc -b shared"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.39.0",
+    "concurrently": "^9.2.1",
+    "eslint": "^9.39.0",
+    "typescript": "~5.9.3",
+    "typescript-eslint": "^8.48.0",
+    "vitest": "^4.0.0"
+  }
+}
