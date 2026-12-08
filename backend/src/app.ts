@@ -1,24 +1,22 @@
 import type { DatabaseSync } from 'node:sqlite'
 import express from 'express'
 import type { ErrorRequestHandler } from 'express'
-import { analysisRequest, maxUploadBytes } from '@workbench/shared'
-import type { AnalysisResult } from '@workbench/shared'
-import { mockAnswer } from './ai.js'
-import type { Answer, Source } from './ai.js'
+import { analysisRequest, legacyAnalysisRequest, maxUploadBytes } from '@workbench/shared'
+import { mockProvider } from './ai-providers/mock.js'
+import type { AiProvider } from './ai-providers/provider.js'
+import { createAnalysisRepository } from './repositories/analyses.js'
+import { AnalysisProviderError, analyzeDocuments } from './services/analysis.js'
 import { ProcessingError } from './document-processors/processor.js'
 import { uploadDocuments } from './middleware/document-upload.js'
 import { createDocumentRepository } from './repositories/documents.js'
 import { processDocument, sanitizeFilename, UploadError } from './services/documents.js'
 
-export function createApp(
-  db: DatabaseSync,
-  answer: Answer = mockAnswer,
-  mode: AnalysisResult['mode'] = 'mock',
-) {
+export function createApp(db: DatabaseSync, provider: AiProvider = mockProvider) {
   const repository = createDocumentRepository(db)
+  const analyses = createAnalysisRepository(db)
   const app = express()
 
-  app.get('/api/health', (_req, res) => { res.json({ status: 'ok', mode }) })
+  app.get('/api/health', (_req, res) => { res.json({ status: 'ok', mode: provider.mode }) })
   app.get('/api/documents', (_req, res) => { res.json(repository.list()) })
   app.post('/api/documents/upload', uploadDocuments(repository))
 
@@ -33,17 +31,18 @@ export function createApp(
     res.status(201).json(document)
   })
 
-  app.post('/api/analysis', express.json({ limit: '16kb' }), async (req, res) => {
-    const parsed = analysisRequest.safeParse(req.body)
+  app.post(['/api/analysis', '/api/analyses'], express.json({ limit: '16kb' }), async (req, res) => {
+    const legacy = req.path === '/api/analysis'
+    const parsed = (legacy ? legacyAnalysisRequest : analysisRequest).safeParse(req.body)
     if (!parsed.success) {
-      res.status(400).json({ error: 'Select 1–10 documents and enter a question of up to 1,000 characters.' })
+      res.status(400).json({ error: 'Select 1–10 documents and enter an analysis instruction of up to 1,000 characters.' })
       return
     }
 
-    const { documentIds, question } = parsed.data
-    const documents: Source[] = []
+    const { documentIds, instruction } = parsed.data
+    const documents = []
     for (const id of new Set(documentIds)) {
-      const document = repository.findSource(id)
+      const document = repository.findForAnalysis(id)
       if (!document) {
         res.status(404).json({ error: `Document ${id} was not found.` })
         return
@@ -51,17 +50,37 @@ export function createApp(
       documents.push(document)
     }
 
-    try {
-      const result: AnalysisResult = { answer: await answer(question, documents), mode }
-      res.json(result)
-    } catch {
-      res.status(502).json({ error: 'The AI provider could not answer. Try again.' })
+    const result = await analyzeDocuments(provider, instruction, documents)
+    const saved = analyses.save(instruction, documents.map(document => document.id), result)
+    if (legacy) {
+      const answer = saved.documentSummaries.map(document =>
+        `[${document.documentId}] ${document.filename}\n${document.summary.text}`,
+      ).join('\n\n')
+      res.json({ ...saved, answer })
+      return
     }
+    res.status(201).json(saved)
+  })
+
+  app.get('/api/analyses/:id', (req, res) => {
+    const id = Number(req.params.id)
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id)) {
+      res.status(400).json({ error: 'Use a valid analysis ID.' })
+      return
+    }
+    const result = analyses.find(id)
+    if (!result) {
+      res.status(404).json({ error: 'Analysis was not found.' })
+      return
+    }
+    res.json(result)
   })
 
   const handleError: ErrorRequestHandler = (error, _req, res, next) => {
     if (res.headersSent) return next(error)
-    if (error instanceof ProcessingError) {
+    if (error instanceof AnalysisProviderError) {
+      res.status(error.status).json({ error: error.message })
+    } else if (error instanceof ProcessingError) {
       res.status(error instanceof UploadError ? error.status : 422).json({ error: error.message })
     } else if (error.status === 413) {
       res.status(413).json({ error: 'Request exceeds the size limit.' })

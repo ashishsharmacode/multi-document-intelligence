@@ -33,6 +33,12 @@ Send up to 10 files per request to `POST /api/documents/upload` using multipart 
 
 The workbench supports text-based PDFs and UTF-8 TXT and CSV. It stores chunks with one-based PDF page, CSV record, or TXT line references. CSV record numbers count nonempty records, including the header when present. PDF pages without extractable text are reported, and PDFs that require OCR fail when no text can be extracted. Each document is limited to 500,000 extracted characters and 2,000 chunks of up to 1,800 characters each. PDFs also have a 250-page limit. Documents that exceed a limit are rejected in full.
 
-The default mock mode ranks excerpts by question keywords and returns a source ID for each selected document. It runs locally without credentials.
+## AI analysis
 
-OpenAI mode sends the question and up to the first 6,000 characters from each selected document to the configured model. To opt in for documents approved for external processing, set `AI_MODE=openai` and `OPENAI_API_KEY` in the root `.env`, then restart the API. `OPENAI_MODEL` defaults to `gpt-4.1-mini`.
+Select documents and enter a custom instruction. The engine extracts structured facts independently for each document. It then compares the verified extracted facts across the selection. The report contains summaries, comparison rows, discrepancies, missing information, insights, and evidence. Citations identify the document, chunk, filename, and available page, row, or line location. A citation matches only if the quote appears in its cited chunk. Extracted values also need a verbatim match, and empty or invalid evidence leaves findings unverified. A matched citation does not validate an interpretation.
+
+Create a report with `POST /api/analyses` and a JSON body such as `{"documentIds":[1,2],"instruction":"Compare renewal dates and fees."}`. Fetch the saved report with `GET /api/analyses/:id`. The original `POST /api/analysis` route still accepts a `question` field.
+
+Mock mode is the default and requires no credentials. It uses keyword matching, labelled fields, CSV headers, and simple extraction patterns. It can miss unlabelled entities and nuanced comparisons. For OpenAI mode, set `AI_MODE=openai`, `OPENAI_API_KEY`, and optionally `OPENAI_MODEL` in the root `.env`, then restart the API. The default model is `gpt-4.1-mini`. Enable this mode only for documents approved for external processing.
+
+Each extraction reviews up to 24 selected chunks and 6,000 characters per document. A warning identifies any document that could only be partially reviewed. The comparison receives structured facts and document metadata. OpenAI calls time out after 20 seconds each, and the analysis has a 60-second deadline. Completed reports and their document selections are saved in SQLite.

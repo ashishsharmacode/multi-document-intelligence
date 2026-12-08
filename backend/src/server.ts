@@ -4,7 +4,8 @@ import { loadEnvFile } from 'node:process'
 import { DatabaseSync } from 'node:sqlite'
 import { fileURLToPath } from 'node:url'
 import { z } from 'zod'
-import { createOpenAIAnswer, mockAnswer } from './ai.js'
+import { mockProvider } from './ai-providers/mock.js'
+import { createOpenAIProvider } from './ai-providers/openai.js'
 import { createApp } from './app.js'
 
 const root = fileURLToPath(new URL('../../', import.meta.url))
@@ -30,10 +31,10 @@ if (AI_MODE === 'openai' && !OPENAI_API_KEY?.trim()) {
 const databasePath = config.DATABASE_PATH === ':memory:' ? ':memory:' : resolve(root, config.DATABASE_PATH)
 if (databasePath !== ':memory:') mkdirSync(dirname(databasePath), { recursive: true })
 const db = new DatabaseSync(databasePath)
-const answer = AI_MODE === 'openai' && OPENAI_API_KEY
-  ? createOpenAIAnswer(OPENAI_API_KEY, OPENAI_MODEL)
-  : mockAnswer
+const provider = AI_MODE === 'openai' && OPENAI_API_KEY
+  ? createOpenAIProvider(OPENAI_API_KEY.trim(), OPENAI_MODEL)
+  : mockProvider
 
-createApp(db, answer, AI_MODE).listen(config.API_PORT, '127.0.0.1', () => {
+createApp(db, provider).listen(config.API_PORT, '127.0.0.1', () => {
   console.log(`Workbench API running at http://127.0.0.1:${config.API_PORT} (${AI_MODE})`)
 })

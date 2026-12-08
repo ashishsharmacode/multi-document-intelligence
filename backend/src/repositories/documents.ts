@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite'
 import type { DocumentChunk, DocumentSummary, DocumentType } from '@workbench/shared'
-import type { Source } from '../ai.js'
+import type { AnalysisChunk } from '../ai-providers/provider.js'
 
 export const mimeTypes = {
   pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv',
@@ -41,22 +41,28 @@ export function createDocumentRepository(db: DatabaseSync) {
   `)
   const list = db.prepare(`SELECT ${summaryColumns} FROM documents ORDER BY id DESC`)
   const find = db.prepare(`SELECT ${summaryColumns}, text FROM documents WHERE id = ?`)
-  const readChunks = db.prepare('SELECT content, reference_kind, reference_number FROM document_chunks WHERE document_id = ? ORDER BY chunk_index')
+  const readChunks = db.prepare('SELECT chunk_index, content, reference_kind, reference_number FROM document_chunks WHERE document_id = ? ORDER BY chunk_index')
 
   return {
     list: () => list.all() as unknown as DocumentSummary[],
-    findSource(id: number): Source | undefined {
-      const row = find.get(id) as unknown as Source | undefined
-      if (!row || !row.chunkCount) return row
-      let previousReference = ''
-      const parts: string[] = []
-      for (const chunk of readChunks.all(id)) {
-        const reference = `${chunk.reference_kind}:${chunk.reference_number}`
-        if (previousReference && reference !== previousReference) parts.push('\n')
-        parts.push(String(chunk.content))
-        previousReference = reference
+    findForAnalysis(id: number) {
+      const row = find.get(id) as unknown as (DocumentSummary & { text: string }) | undefined
+      if (!row) return undefined
+      const chunks = readChunks.all(id).map(chunk => ({
+        id: `${id}:${chunk.chunk_index}`,
+        content: String(chunk.content),
+        reference: {
+          kind: chunk.reference_kind as DocumentChunk['reference']['kind'],
+          number: Number(chunk.reference_number),
+        },
+      })) as AnalysisChunk[]
+      if (row.text && !chunks.length) {
+        // The first schema stored a single extracted-text value per document.
+        for (let index = 0; index < row.text.length; index += 1_800) {
+          chunks.push({ id: `${id}:legacy:${index / 1_800}`, content: row.text.slice(index, index + 1_800), reference: null })
+        }
       }
-      return { ...row, text: parts.join('') }
+      return { id, filename: row.name, chunks, legacy: Boolean(row.text && !row.chunkCount) }
     },
     save(name: string, type: DocumentType, sizeBytes: number, chunks: DocumentChunk[]): DocumentSummary {
       const mimeType = mimeTypes[type]

@@ -45,14 +45,22 @@ describe('document analysis API', () => {
     const list = await request(app).get('/api/documents').expect(200)
     expect(list.body).toEqual([...documents].reverse())
 
-    const query = { documentIds: documents.map((document: { id: number }) => document.id), question: 'When is the review milestone?' }
-    const first = await request(app).post('/api/analysis').send(query).expect(200)
-    const second = await request(app).post('/api/analysis').send(query).expect(200)
-    expect(first.body).toEqual(second.body)
-    expect(first.body).toMatchObject({ mode: 'mock' })
-    expect(first.body.answer).toContain('The pilot milestone is scheduled for February 9.')
-    expect(first.body.answer).toContain('["Review","February 16","Noah"]')
-    expect(first.body.answer).toContain('The review milestone is February 16.')
+    const query = { documentIds: documents.map((document: { id: number }) => document.id), instruction: 'When is the review milestone?' }
+    const first = await request(app).post('/api/analyses').send(query).expect(201)
+    const second = await request(app).post('/api/analyses').send(query).expect(201)
+    expect(second.body).toEqual({ ...first.body, id: second.body.id })
+    expect(first.body.id).not.toBe(second.body.id)
+    expect(first.body).toMatchObject({ mode: 'mock', documentSummaries: [
+      { summary: { text: 'The pilot milestone is scheduled for February 9.' } },
+      { summary: { text: '["Review","February 16","Noah"]' } },
+      { summary: { text: 'The review milestone is February 16.' } },
+    ] })
+    expect(first.body.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({ filename: 'review.pdf', reference: { kind: 'page', number: 1 } }),
+      expect.objectContaining({ filename: 'milestones.csv', reference: { kind: 'row', number: 3 } }),
+    ]))
+    await request(createApp(database)).get(`/api/analyses/${first.body.id}`).expect(200, first.body)
+    expect(database.prepare('SELECT count(*) AS links FROM analysis_documents').get()?.links).toBe(6)
   })
 
   it('rejects unsupported, corrupt, and oversized files without storing them', async () => {

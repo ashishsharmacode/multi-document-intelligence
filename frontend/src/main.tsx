@@ -3,6 +3,7 @@ import type { FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { maxSelectedDocuments, maxUploadFiles } from '@workbench/shared'
 import type { AnalysisResult, DocumentSummary, UploadResponse } from '@workbench/shared'
+import { AnalysisReport } from './AnalysisReport.js'
 import './style.css'
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
@@ -70,10 +71,10 @@ function Workbench() {
     setError('')
     setResult(undefined)
     try {
-      setResult(await api<AnalysisResult>('analysis', {
+      setResult(await api<AnalysisResult>('analyses', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ documentIds: selected, question }),
+        body: JSON.stringify({ documentIds: selected, instruction: question }),
       }))
     } catch (error) {
       setError(error instanceof Error ? error.message : 'Analysis failed.')
@@ -88,7 +89,7 @@ function Workbench() {
         <h1 className="max-w-3xl font-serif text-4xl leading-tight tracking-tight sm:text-5xl">
           Multi-Document Intelligence Workbench
         </h1>
-        <p className="mt-3 text-stone-600">Ask a question across your selected documents.</p>
+        <p className="mt-3 text-stone-600">Analyze your selected documents with a custom instruction.</p>
       </header>
       {error && <p role="alert" className="mb-5 whitespace-pre-line rounded-lg bg-red-50 p-4 text-red-900">{error}</p>}
       <div className="grid items-start gap-6 md:grid-cols-[minmax(0,1fr)_minmax(0,1.65fr)]">
@@ -137,7 +138,7 @@ function Workbench() {
         <section aria-labelledby="analysis-heading" className="panel">
           <h2 id="analysis-heading" className="text-lg font-semibold">Analysis</h2>
           <form onSubmit={analyze} className="mt-4">
-            <label htmlFor="question" className="block text-sm font-semibold">Question</label>
+            <label htmlFor="question" className="block text-sm font-semibold">Analysis instruction</label>
             <textarea
               id="question"
               rows={4}
@@ -160,13 +161,8 @@ function Workbench() {
             {busy === 'loading' && 'Loading documents…'}
             {busy === 'uploading' && 'Uploading documents…'}
             {busy === 'analyzing' && 'Analyzing documents…'}
-            {result && (
-              <div className="border-t border-stone-200 pt-4">
-                <h3 className="font-semibold text-stone-900">{result.mode === 'mock' ? 'Mock result' : 'OpenAI answer'}</h3>
-                <p className="mt-2 whitespace-pre-wrap wrap-anywhere text-stone-800">{result.answer}</p>
-              </div>
-            )}
           </div>
+          {result && <AnalysisReport result={result} />}
         </section>
       </div>
     </main>
