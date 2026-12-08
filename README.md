@@ -22,7 +22,7 @@ cp .env.example .env
 npm run dev
 ```
 
-Open the URL printed by Vite, normally `http://localhost:5173`. The backend binds to `127.0.0.1:3001` by default. Vite proxies `/api` to the backend. The default configuration creates the SQLite database on first start.
+Open the URL printed by Vite, normally `http://localhost:5173`. The backend binds to `127.0.0.1:3001` by default. Vite proxies `/api` to the backend. The default configuration creates the SQLite database on first start. If port 5173 is busy, run `WEB_PORT=4173 npm run dev` with preview stopped. For another port, add the matching origin to `CORS_ALLOWED_ORIGINS`.
 
 To check the compiled app, build it and run the backend and frontend preview in separate terminals.
 
@@ -44,6 +44,7 @@ Copy [.env.example](.env.example) to the repository root as `.env`. Shell enviro
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `API_PORT` | `3001` | Express loopback port and Vite proxy target |
+| `WEB_PORT` | `5173` | Vite development server port |
 | `DATABASE_PATH` | `./data/workbench.sqlite` | SQLite path relative to the repository root, an absolute path, or `:memory:` for ephemeral data |
 | `AI_MODE` | `mock` | `mock` for local deterministic analysis or `openai` for the external provider |
 | `OPENAI_API_KEY` | Empty | Required only with `AI_MODE=openai` |
@@ -178,7 +179,9 @@ The following are proposed improvements.
 
 ## AI development tools used
 
-**Candidate confirmation required.** OpenAI Codex assisted with implementation, tests, sample preparation, documentation, and verification in this workspace. The app itself supports a deterministic mock provider and optional OpenAI runtime analysis. Before submission, the candidate should confirm this disclosure, add any other tools they used, and describe the changes or outputs they personally reviewed.
+**Confirmed tool:** OpenAI Codex assisted with implementation, tests, sample preparation, documentation, and verification in this workspace. The app itself supports a deterministic mock provider and optional OpenAI runtime analysis.
+
+**Candidate confirmation required.** Add any other AI tools used and describe the changes or outputs you personally reviewed.
 
 ## Candidate's architectural and implementation decisions
 
