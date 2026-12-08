@@ -51,6 +51,11 @@ export const legacyAnalysisRequest = z.object({
 
 export type AiMode = 'mock' | 'openai'
 
+export interface HealthResponse {
+  status: 'ok'
+  mode: AiMode
+}
+
 export interface EvidenceReference {
   documentId: number
   chunkId: string

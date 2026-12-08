@@ -1,171 +1,166 @@
 import { StrictMode, useEffect, useState } from 'react'
-import type { FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import { maxSelectedDocuments, maxUploadFiles } from '@workbench/shared'
-import type { AnalysisResult, DocumentSummary, UploadResponse } from '@workbench/shared'
-import { AnalysisReport } from './AnalysisReport.js'
+import type { AiMode, AnalysisResult, DocumentSummary } from '@workbench/shared'
+import { api, errorMessage } from './api.js'
+import { AnalysisReport, ReportPlaceholder } from './AnalysisReport.js'
+import { AnalysisComposer } from './components/AnalysisComposer.js'
+import { DocumentsPanel } from './components/DocumentsPanel.js'
+import type { UploadItem } from './components/DocumentsPanel.js'
+import { Badge, Spinner } from './components/Status.js'
 import './style.css'
 
-async function api<T>(path: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`/api/${path}`, options)
-  if (!response.ok) {
-    const payload = await response.json().catch(() => null)
-    throw new Error(payload?.error ?? `Request failed (HTTP ${response.status}).`)
-  }
-  return response.json() as Promise<T>
-}
-
 function Workbench() {
+  const [mode, setMode] = useState<AiMode | 'loading' | 'unavailable'>('loading')
   const [documents, setDocuments] = useState<DocumentSummary[]>([])
   const [selected, setSelected] = useState<number[]>([])
-  const [question, setQuestion] = useState('')
-  const [result, setResult] = useState<AnalysisResult>()
-  const [error, setError] = useState('')
-  const [uploadNotice, setUploadNotice] = useState('')
-  const [busy, setBusy] = useState<'loading' | 'uploading' | 'analyzing' | null>('loading')
+  const [uploads, setUploads] = useState<UploadItem[]>([])
+  const [warnings, setWarnings] = useState<Record<number, string[]>>({})
+  const [instruction, setInstruction] = useState('')
+  const [report, setReport] = useState<AnalysisResult>()
+  const [loading, setLoading] = useState(true)
+  const [uploading, setUploading] = useState(false)
+  const [analyzing, setAnalyzing] = useState(false)
+  const [removing, setRemoving] = useState<number | null>(null)
+  const [loadError, setLoadError] = useState('')
+  const [uploadError, setUploadError] = useState('')
+  const [removeError, setRemoveError] = useState('')
+  const [analysisError, setAnalysisError] = useState('')
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const [notice, setNotice] = useState('')
+  const busy = loading || uploading || analyzing || removing !== null
 
   useEffect(() => {
     const controller = new AbortController()
-    api<DocumentSummary[]>('documents', { signal: controller.signal })
-      .then(setDocuments)
-      .catch(error => {
-        if (!controller.signal.aborted) setError(error.message)
-      })
-      .finally(() => {
-        if (!controller.signal.aborted) setBusy(null)
-      })
+    const { signal } = controller
+    api.health(signal).then(result => setMode(result.mode))
+      .catch(() => { if (!signal.aborted) setMode('unavailable') })
+    api.documents(signal).then(setDocuments)
+      .catch(error => { if (!signal.aborted) setLoadError(errorMessage(error, 'Could not load documents.')) })
+      .finally(() => { if (!signal.aborted) setLoading(false) })
     return () => controller.abort()
-  }, [])
+  }, [loadAttempt])
+
+  function retry() {
+    setLoading(true)
+    setMode('loading')
+    setLoadError('')
+    setLoadAttempt(attempt => attempt + 1)
+  }
 
   async function upload(files: File[]) {
-    setError('')
-    setUploadNotice('')
+    setUploadError('')
+    setNotice('')
+    if (busy || !files.length) return
     if (files.length > maxUploadFiles) {
-      setError(`Choose at most ${maxUploadFiles} files per upload.`)
+      setUploadError(`Choose at most ${maxUploadFiles} files per upload.`)
       return
     }
-
-    setBusy('uploading')
-    const body = new FormData()
-    for (const file of files) body.append('files', file)
+    const pending: UploadItem[] = files.map((file, index) => ({
+      key: `${index}:${file.name}`, name: file.name, size: file.size,
+    }))
+    setUploads(pending)
+    setUploading(true)
     try {
-      const { results } = await api<UploadResponse>('documents/upload', { method: 'POST', body })
-      const processed = results.filter(result => result.status === 'processed')
-      const failed = results.filter(result => result.status === 'failed')
-      const documents = processed.map(result => result.document)
-      const warnings = processed.flatMap(result => result.warnings.map(warning => `${result.name} — ${warning}`))
-      setDocuments(current => [...documents].reverse().concat(current))
-      setSelected(current => [...current, ...documents.map(document => document.id)].slice(0, maxSelectedDocuments))
-      setError(failed.map(result => `${result.name || 'Unnamed file'} — ${result.error}`).join('\n'))
-      setUploadNotice([`Processed ${processed.length} of ${results.length} files.`, ...warnings].join('\n'))
+      const { results } = await api.upload(files)
+      const ready = results.filter(item => item.status === 'processed')
+      const ids = ready.map(item => item.document.id)
+      setDocuments(current => [...ready.map(item => item.document).reverse(), ...current])
+      setSelected(current => [...current, ...ids].slice(0, maxSelectedDocuments))
+      setWarnings(current => ({ ...current, ...Object.fromEntries(ready.map(item => [item.document.id, item.warnings])) }))
+      setUploads(pending.flatMap((item, index) => {
+        const result = results[index]
+        if (result?.status === 'processed') return []
+        return [{ ...item, name: result?.name || item.name, error: result?.error ?? 'No processing result was returned.' }]
+      }))
+      setNotice(`Processed ${ready.length} of ${files.length} files.`)
     } catch (error) {
-      setError(error instanceof Error ? error.message : 'Upload failed.')
+      setUploads([])
+      setUploadError(errorMessage(error, 'Upload failed.'))
     } finally {
-      setBusy(null)
+      setUploading(false)
     }
   }
 
-  async function analyze(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault()
-    setBusy('analyzing')
-    setError('')
-    setResult(undefined)
+  async function remove(id: number) {
+    if (busy) return
+    setRemoving(id)
+    setRemoveError('')
+    setNotice('')
     try {
-      setResult(await api<AnalysisResult>('analyses', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ documentIds: selected, instruction: question }),
-      }))
+      await api.removeDocument(id)
+      setDocuments(current => current.filter(document => document.id !== id))
+      setSelected(current => current.filter(documentId => documentId !== id))
+      setWarnings(current => {
+        const next = { ...current }
+        delete next[id]
+        return next
+      })
+      setNotice('Document removed.')
     } catch (error) {
-      setError(error instanceof Error ? error.message : 'Analysis failed.')
+      setRemoveError(errorMessage(error, 'Could not remove the document.'))
     } finally {
-      setBusy(null)
+      setRemoving(null)
+    }
+  }
+
+  async function analyze() {
+    if (busy || !selected.length || !instruction.trim()) return
+    setAnalysisError('')
+    setAnalyzing(true)
+    setNotice('')
+    try {
+      const result = await api.analyze({ documentIds: selected, instruction: instruction.trim() })
+      setReport(result)
+      setMode(result.mode)
+      setNotice('Analysis complete. Your report is ready.')
+    } catch (error) {
+      setAnalysisError(errorMessage(error, 'Analysis failed.'))
+    } finally {
+      setAnalyzing(false)
     }
   }
 
   return (
-    <main className="mx-auto max-w-6xl px-5 py-12 sm:px-10">
-      <header className="mb-10 border-b border-stone-300 pb-8">
-        <h1 className="max-w-3xl font-serif text-4xl leading-tight tracking-tight sm:text-5xl">
-          Multi-Document Intelligence Workbench
-        </h1>
-        <p className="mt-3 text-stone-600">Analyze your selected documents with a custom instruction.</p>
-      </header>
-      {error && <p role="alert" className="mb-5 whitespace-pre-line rounded-lg bg-red-50 p-4 text-red-900">{error}</p>}
-      <div className="grid items-start gap-6 md:grid-cols-[minmax(0,1fr)_minmax(0,1.65fr)]">
-        <section aria-labelledby="documents-heading" className="panel">
-          <h2 id="documents-heading" className="text-lg font-semibold">Documents</h2>
-          <label htmlFor="files" className="mt-4 block text-sm font-semibold">Upload files</label>
-          <input
-            id="files"
-            className="mt-2 block w-full text-sm file:mr-3 file:rounded-md file:border-0 file:bg-teal-50 file:px-3 file:py-2 file:font-semibold file:text-teal-900 disabled:opacity-50"
-            type="file"
-            accept=".pdf,.txt,.csv"
-            multiple
-            disabled={busy !== null}
-            aria-describedby="file-limits"
-            onChange={event => {
-              const files = Array.from(event.currentTarget.files ?? [])
-              event.currentTarget.value = ''
-              if (files.length) void upload(files)
-            }}
-          />
-          <p id="file-limits" className="mt-2 text-sm text-stone-600">PDF, TXT or CSV · Up to 10 files, 10 MiB each</p>
-          {uploadNotice && <p role="status" className="mt-3 whitespace-pre-line text-sm text-stone-700">{uploadNotice}</p>}
-          <p className="mt-6 text-sm font-semibold">{selected.length} of {maxSelectedDocuments} selected</p>
-          {documents.length === 0 && busy === null && <p className="mt-2 text-sm text-stone-600">No documents uploaded yet.</p>}
-          <ul className="mt-2 divide-y divide-stone-200">
-            {documents.map(document => (
-              <li key={document.id}>
-                <label className="flex items-start gap-3 py-3 text-sm">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 size-4 shrink-0 accent-teal-800"
-                    checked={selected.includes(document.id)}
-                    disabled={busy !== null || (!selected.includes(document.id) && selected.length >= maxSelectedDocuments)}
-                    onChange={event => {
-                      const checked = event.currentTarget.checked
-                      setSelected(current => checked ? [...current, document.id] : current.filter(id => id !== document.id))
-                    }}
-                  />
-                  <span className="min-w-0 flex-1 wrap-anywhere">{document.name}</span>
-                  <span className="text-xs text-stone-600">{document.type.toUpperCase()} · #{document.id}</span>
-                </label>
-              </li>
-            ))}
-          </ul>
-        </section>
-        <section aria-labelledby="analysis-heading" className="panel">
-          <h2 id="analysis-heading" className="text-lg font-semibold">Analysis</h2>
-          <form onSubmit={analyze} className="mt-4">
-            <label htmlFor="question" className="block text-sm font-semibold">Analysis instruction</label>
-            <textarea
-              id="question"
-              rows={4}
-              maxLength={1000}
-              required
-              value={question}
-              onChange={event => setQuestion(event.currentTarget.value)}
-              className="mt-2 block w-full rounded-lg border border-stone-300 bg-white px-3 py-2"
-              placeholder="What milestones do these documents mention?"
-            />
-            <button
-              type="submit"
-              disabled={busy !== null || selected.length === 0 || !question.trim()}
-              className="mt-4 rounded-lg bg-teal-900 px-4 py-2 font-semibold text-white enabled:hover:bg-teal-800 disabled:opacity-50"
-            >
-              Analyze documents
-            </button>
-          </form>
-          <div role="status" className="mt-4 text-sm text-stone-600">
-            {busy === 'loading' && 'Loading documents…'}
-            {busy === 'uploading' && 'Uploading documents…'}
-            {busy === 'analyzing' && 'Analyzing documents…'}
+    <div
+      onDragOver={event => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
+      onDrop={event => { if (event.dataTransfer.files.length) event.preventDefault() }}
+    >
+      <header className="border-b border-slate-200 bg-white">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-x-5 gap-y-4 px-4 py-5 sm:px-8 lg:px-10">
+          <div className="flex min-w-0 items-center gap-3">
+            <div aria-hidden="true" className="grid size-10 shrink-0 place-items-center rounded-xl bg-indigo-700 shadow-sm">
+              <span className="relative h-5 w-4 rounded-sm border-2 border-white before:absolute before:inset-x-0.5 before:top-1 before:h-0.5 before:bg-white after:absolute after:inset-x-0.5 after:top-2.5 after:h-0.5 after:bg-white" />
+            </div>
+            <h1 className="max-w-3xl text-lg leading-tight font-bold tracking-tight text-slate-950 sm:text-2xl lg:text-[1.65rem]">Multi-Document Intelligence Workbench</h1>
           </div>
-          {result && <AnalysisReport result={result} />}
-        </section>
-      </div>
-    </main>
+          <div className="flex items-center gap-2 text-sm text-slate-600" role="status">
+            <span>AI provider</span>
+            <Badge tone={mode === 'unavailable' ? 'error' : mode === 'mock' ? 'info' : mode === 'openai' ? 'success' : 'neutral'}>
+              {mode === 'loading' ? <><Spinner /> Checking…</> : mode === 'unavailable' ? 'Unavailable' : mode === 'mock' ? 'Mock AI' : 'OpenAI'}
+            </Badge>
+          </div>
+        </div>
+      </header>
+      <main className="mx-auto max-w-7xl space-y-5 px-4 py-6 sm:px-8 sm:py-8 lg:px-10">
+        <p role="status" className={notice ? 'rounded-lg border border-indigo-100 bg-indigo-50 px-3.5 py-2 text-sm text-indigo-900' : 'sr-only'}>{notice}</p>
+        <div className="grid items-start gap-5 lg:grid-cols-[minmax(0,1fr)_minmax(0,1.15fr)]">
+          <DocumentsPanel
+            documents={documents} selected={selected} uploads={uploads} warnings={warnings}
+            loading={loading} uploading={uploading} disabled={busy} removing={removing}
+            loadError={loadError} uploadError={uploadError} removeError={removeError}
+            onRetry={retry} onFiles={files => void upload(files)} onRemove={id => void remove(id)}
+            onDismiss={key => setUploads(current => current.filter(item => item.key !== key))}
+            onSelect={(id, checked) => setSelected(current => checked
+              ? current.includes(id) || current.length >= maxSelectedDocuments ? current : [...current, id]
+              : current.filter(value => value !== id))}
+          />
+          <AnalysisComposer instruction={instruction} selectedCount={selected.length} disabled={busy}
+            analyzing={analyzing} error={analysisError} onChange={setInstruction} onSubmit={() => void analyze()} />
+        </div>
+        {report && !analyzing ? <AnalysisReport key={report.id} result={report} /> : <ReportPlaceholder analyzing={analyzing} />}
+      </main>
+    </div>
   )
 }
 

@@ -34,17 +34,33 @@ export function createDocumentRepository(db: DatabaseSync) {
   }
   if (!columns.includes('size_bytes')) db.exec('ALTER TABLE documents ADD COLUMN size_bytes INTEGER')
 
+  if (!columns.includes('removed_at')) db.exec('ALTER TABLE documents ADD COLUMN removed_at TEXT')
+
+  const remove = db.prepare("UPDATE documents SET removed_at = CURRENT_TIMESTAMP, text = '' WHERE id = ? AND removed_at IS NULL")
+  const removeChunks = db.prepare('DELETE FROM document_chunks WHERE document_id = ?')
   const insert = db.prepare("INSERT INTO documents (name, type, text, mime_type, size_bytes) VALUES (?, ?, '', ?, ?)")
   const insertChunk = db.prepare(`
     INSERT INTO document_chunks (document_id, chunk_index, content, reference_kind, reference_number)
     VALUES (?, ?, ?, ?, ?)
   `)
-  const list = db.prepare(`SELECT ${summaryColumns} FROM documents ORDER BY id DESC`)
-  const find = db.prepare(`SELECT ${summaryColumns}, text FROM documents WHERE id = ?`)
+  const list = db.prepare(`SELECT ${summaryColumns} FROM documents WHERE removed_at IS NULL ORDER BY id DESC`)
+  const find = db.prepare(`SELECT ${summaryColumns}, text FROM documents WHERE id = ? AND removed_at IS NULL`)
   const readChunks = db.prepare('SELECT chunk_index, content, reference_kind, reference_number FROM document_chunks WHERE document_id = ? ORDER BY chunk_index')
 
   return {
     list: () => list.all() as unknown as DocumentSummary[],
+    remove(id: number): boolean {
+      db.exec('BEGIN')
+      try {
+        const { changes } = remove.run(id)
+        if (changes) removeChunks.run(id)
+        db.exec('COMMIT')
+        return Boolean(changes)
+      } catch (error) {
+        db.exec('ROLLBACK')
+        throw error
+      }
+    },
     findForAnalysis(id: number) {
       const row = find.get(id) as unknown as (DocumentSummary & { text: string }) | undefined
       if (!row) return undefined

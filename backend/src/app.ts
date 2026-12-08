@@ -20,6 +20,19 @@ export function createApp(db: DatabaseSync, provider: AiProvider = mockProvider)
   app.get('/api/documents', (_req, res) => { res.json(repository.list()) })
   app.post('/api/documents/upload', uploadDocuments(repository))
 
+  app.delete('/api/documents/:id', (req, res) => {
+    const id = Number(req.params.id)
+    if (!/^[1-9]\d*$/.test(req.params.id) || !Number.isSafeInteger(id)) {
+      res.status(400).json({ error: 'Use a valid document ID.' })
+      return
+    }
+    if (!repository.remove(id)) {
+      res.status(404).json({ error: 'Document was not found.' })
+      return
+    }
+    res.sendStatus(204)
+  })
+
   app.post('/api/documents', express.raw({ type: 'application/octet-stream', limit: maxUploadBytes }), async (req, res) => {
     if (typeof req.query.name !== 'string' || !Buffer.isBuffer(req.body)) {
       throw new UploadError('Provide a filename and a file.', 400)

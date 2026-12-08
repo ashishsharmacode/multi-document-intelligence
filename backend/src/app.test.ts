@@ -147,6 +147,24 @@ describe('document analysis API', () => {
     }
   })
 
+  it('removes a document and its chunks while keeping saved report evidence', async () => {
+    const uploaded = await upload('document.txt', Buffer.from('Owner: Casey')).expect(201)
+    const id: number = uploaded.body.id
+    const analysis = await request(app).post('/api/analyses')
+      .send({ documentIds: [id], instruction: 'Extract the owner.' }).expect(201)
+
+    await request(app).delete('/api/documents/invalid').expect(400)
+    await request(app).delete(`/api/documents/${id}`).expect(204)
+    await request(app).delete(`/api/documents/${id}`).expect(404)
+    await request(app).get('/api/documents').expect(200, [])
+    await request(app).post('/api/analyses')
+      .send({ documentIds: [id], instruction: 'Extract the owner.' }).expect(404)
+    expect(database.prepare('SELECT count(*) AS chunks FROM document_chunks WHERE document_id = ?').get(id)?.chunks).toBe(0)
+    await request(app).get(`/api/analyses/${analysis.body.id}`).expect(200, analysis.body)
+    const next = await upload('replacement.txt', Buffer.from('Owner: Jordan')).expect(201)
+    expect(next.body.id).not.toBe(id)
+  })
+
   it('distinguishes invalid questions from missing documents', async () => {
     await request(app).post('/api/analysis').send({ documentIds: [], question: '' }).expect(400)
     await request(app).post('/api/analysis').send({ documentIds: [2], question: 'What changed?' }).expect(404)
