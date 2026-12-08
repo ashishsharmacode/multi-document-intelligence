@@ -1,10 +1,20 @@
 # Multi-Document Intelligence Workbench
 
-Upload PDF, TXT, and CSV files, select up to 10 documents, and ask a question across them.
+A local assessment app for comparing uploaded PDF, TXT, and CSV documents. Upload a batch, select documents, and enter an instruction. The workbench extracts facts, compares them across sources, and produces a report with inspectable citations. Default mock mode runs without an API key.
 
-## Run locally
+## Technology stack
 
-Use Node.js 24 and npm. If you use nvm, run `nvm use` from the repository root. Then run the following commands.
+| Layer | Technology |
+| --- | --- |
+| Frontend | React, TypeScript, Vite, Tailwind CSS |
+| API and ingestion | Node.js 24, Express, Multer, Zod, `pdf-parse`, `csv-parse` |
+| Persistence | SQLite via `node:sqlite` |
+| Analysis | Deterministic mock provider or optional OpenAI Chat Completions provider |
+| Tooling | npm workspaces, ESLint, Vitest, Supertest |
+
+## Setup and execution
+
+Use Node.js 24 and npm. If you use nvm, run `nvm use` at the repository root after installing Node 24. Create the local `.env` from the example on first setup.
 
 ```sh
 npm ci
@@ -12,44 +22,172 @@ cp .env.example .env
 npm run dev
 ```
 
-Open the URL printed by Vite, usually http://localhost:5173. Drop the files from `sample-documents/` onto the upload area, select the sources, and ask “When is the review milestone?” The API runs on port 3001 by default. Vite proxies requests under `/api` to Express.
+Open the URL printed by Vite, normally `http://localhost:5173`. The backend binds to `127.0.0.1:3001` by default. Vite proxies `/api` to the backend. The default configuration creates the SQLite database on first start.
 
-| Command | Purpose |
+To check the compiled app, build it and run the backend and frontend preview in separate terminals.
+
+```sh
+npm run build
+npm run start -w backend
+```
+
+```sh
+npm exec -w frontend -- vite preview
+```
+
+The preview normally listens on port 4173 and uses the same API proxy. Vite preview is intended for local verification.
+
+### Environment variables
+
+Copy [.env.example](.env.example) to the repository root as `.env`. Shell environment variables can override file values. Keep the key in the backend configuration environment.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `API_PORT` | `3001` | Express loopback port and Vite proxy target |
+| `DATABASE_PATH` | `./data/workbench.sqlite` | SQLite path relative to the repository root, an absolute path, or `:memory:` for ephemeral data |
+| `AI_MODE` | `mock` | `mock` for local deterministic analysis or `openai` for the external provider |
+| `OPENAI_API_KEY` | Empty | Required only with `AI_MODE=openai` |
+| `OPENAI_MODEL` | `gpt-4.1-mini` | Model used in OpenAI mode |
+| `CORS_ALLOWED_ORIGINS` | HTTP origins on `localhost`, `127.0.0.1`, and `[::1]` at ports 5173 and 4173 | Comma-separated exact origins, with scheme and port and without paths or wildcards |
+
+## Architecture and data flow
+
+```mermaid
+flowchart LR
+    UI[React dashboard] --> API[Express API]
+    API --> Upload[Validate and parse each upload]
+    Upload --> DB[(SQLite chunks and reports)]
+    API --> Select[Select relevant chunks per document]
+    DB --> Select
+    Select --> Extract[Provider extracts facts per document]
+    Extract --> Check[Validate output and verify quotations]
+    Check --> Compare[Provider compares verified facts]
+    Compare --> Report[Validate and assemble report]
+    Report --> DB
+    Report --> UI
+```
+
+1. Multer receives files under the multipart field `files`. The backend validates upload metadata and the selected parser reads each file from a private temporary location. An individual file failure can leave the rest of the valid batch usable.
+2. Each successful file produces ordered chunks with a one-based PDF page, CSV record, or TXT line reference. SQLite stores document metadata and extracted chunks. Temporary copies are removed after processing.
+3. The analysis service selects up to 24 chunks and 6,000 characters per document using instruction keywords. The provider extracts facts separately for each source. Zod validates provider responses. For an extracted fact to be verified, the value must match a quotation in the cited chunk.
+4. The comparison stage receives verified extracted facts and document metadata. The service resolves supporting references, marks unsupported findings as unverified, and persists the structured report. The dashboard displays summaries, comparisons, discrepancies, missing information, key facts and source quotations. **Copy Results** copies the full JSON, including evidence.
+
+### Repository structure
+
+| Path | Responsibility |
 | --- | --- |
-| `npm run dev` | Start the frontend and API with file watching |
-| `npm test` | Run Vitest and Supertest against an in-memory SQLite database |
-| `npm run lint` | Run ESLint |
-| `npm run typecheck` | Check TypeScript project references and emit backend and shared outputs |
-| `npm run build` | Compile the backend and shared package and bundle the frontend |
+| `frontend/src/` | Dashboard, upload and selection controls, analysis report, typed API client |
+| `backend/src/app.ts`, `backend/src/server.ts` | Express routes, middleware integration, environment and server startup |
+| `backend/src/document-processors/`, `backend/src/middleware/` | Format-specific parsing, upload handling and API safeguards |
+| `backend/src/services/`, `backend/src/ai-providers/` | Ingestion and two-stage analysis, mock and OpenAI adapters |
+| `backend/src/repositories/` | SQLite schema initialization, parameterized queries and transactions |
+| `shared/src/` | TypeScript contracts, validation schemas and request limits |
+| `sample-documents/` | Fictional demonstration documents and smaller regression fixtures |
 
-## Architecture
+### Database schema
 
-- `frontend/` contains the React, Vite and Tailwind interface for upload, document selection and analysis.
-- `backend/` contains the Express API, text extraction, SQLite persistence and AI adapter. SQLite stores filenames, formats and extracted text. Multipart uploads use private temporary files during extraction.
-- `shared/` contains TypeScript API contracts, Zod schemas and request limits.
-- `sample-documents/` contains synthetic fixtures in all three formats.
+| Table | Columns and relationships |
+| --- | --- |
+| `documents` | `id` primary key, `name`, `type`, `mime_type`, `size_bytes`, `text` for older uploads, optional `removed_at` |
+| `document_chunks` | Composite key `(document_id, chunk_index)`, extracted `content`, `reference_kind` and `reference_number`. The document foreign key supports cascading delete. |
+| `analyses` | `id` primary key, `instruction`, provider `mode`, JSON `result`, `created_at` |
+| `analysis_documents` | Composite key `(analysis_id, document_id)` linking reports to sources, with an index on `document_id`. Deleting a report cascades to its links. |
 
-Send up to 10 files per request to `POST /api/documents/upload` using multipart form field `files`. Each file can be up to 10 MiB (10,485,760 bytes). The response lists each filename, processing status, stored metadata and warnings or a processing error. Valid files are saved even if another file fails. Temporary copies are removed when the request finishes.
+Removing a document clears its filename and extracted text, removes its chunks and dependent reports in one transaction, and keeps the removed ID reserved. Copies of reports tied to documents removed by earlier versions are retained.
 
-The workbench supports text-based PDFs and UTF-8 TXT and CSV. It stores chunks with one-based PDF page, CSV record, or TXT line references. CSV record numbers count nonempty records, including the header when present. PDF pages without extractable text are reported, and PDFs that require OCR fail when no text can be extracted. Each document is limited to 500,000 extracted characters and 2,000 chunks of up to 1,800 characters each. PDFs also have a 250-page limit. Documents that exceed a limit are rejected in full.
+## API endpoints
 
-Remove a document from the dashboard or call `DELETE /api/documents/:id`. The operation clears its chunks and filename and deletes reports and links that used it, since those reports can contain source text. Reports tied to documents removed by an earlier version are retained. Deletion cannot retract copied output or external API submissions.
+| Method and path | Request and response |
+| --- | --- |
+| `GET /api/health` | Service status and active AI mode |
+| `GET /api/documents` | Metadata for active documents |
+| `POST /api/documents/upload` | Multipart `files` field. Returns each file's processed or failed result, including warnings or an error. |
+| `DELETE /api/documents/:id` | Removes the document and dependent reports, returns `204` |
+| `POST /api/analyses` | JSON `documentIds` and `instruction`. Returns the saved structured analysis with `201`. |
+| `GET /api/analyses/:id` | Returns a saved report or `404` |
+| `POST /api/documents?name=FILE` | Legacy single-file upload using `application/octet-stream`, returns metadata with `201` |
+| `POST /api/analysis` | Legacy analysis endpoint accepting `documentIds` and `question` |
 
-## AI analysis
+Example analysis request, using IDs from the upload or document list.
 
-Select documents and enter a custom instruction. The engine extracts structured facts independently for each document. It then compares the verified extracted facts across the selection. The report contains summaries, comparison rows, discrepancies, missing information, insights, and evidence. Citations identify the document, chunk, filename, and available page, row, or line location. A citation matches only if the quote appears in its cited chunk. Extracted values also need a verbatim match, and empty or invalid evidence leaves findings unverified. A matched citation does not validate an interpretation.
+```json
+{
+  "documentIds": [1, 2, 3],
+  "instruction": "Compare company names, registration numbers, addresses and revenue. Flag missing licence information."
+}
+```
 
-Create a report with `POST /api/analyses` and a JSON body such as `{"documentIds":[1,2],"instruction":"Compare renewal dates and fees."}`. Fetch the saved report with `GET /api/analyses/:id`. The original `POST /api/analysis` route still accepts a `question` field.
+## Completed functionality and assumptions
 
-Mock mode is the default and requires no credentials. It uses keyword matching, labelled fields, CSV headers, and simple extraction patterns. It can miss unlabelled entities and nuanced comparisons. For OpenAI mode, set `AI_MODE=openai`, `OPENAI_API_KEY`, and optionally `OPENAI_MODEL` in the root `.env`, then restart the API. The default model is `gpt-4.1-mini`. Enable this mode only for documents approved for external processing.
+- Batch upload, per-file status and errors, document selection and removal, and persisted results with expandable source evidence.
+- Two-stage analysis with explicit extracted-fact and interpretation labels. A matched citation verifies the quoted text and the cited source. Reviewers still need to assess interpretations.
+- Up to 10 files per batch, 10 MiB per file, and 102 MiB for the entire multipart request. Each document is limited to 500,000 extracted characters, 2,000 chunks of up to 1,800 characters each, and 250 pages for PDFs.
+- Up to 10 selected documents and a 1,000-character instruction per run. OpenAI calls have a 20-second timeout and analysis has a 60-second deadline.
+- The assessment assumes a single local workspace, text-based PDFs, and UTF-8 text and CSV. CSV references count parsed records, including the header when present. Source files and numerical values are considered input claims, without independent validation.
 
-Each extraction reviews up to 24 selected chunks and 6,000 characters per document. A warning identifies any document that could only be partially reviewed. The comparison receives structured facts and document metadata. OpenAI calls time out after 20 seconds each, and the analysis has a 60-second deadline. Completed reports and their document selections are saved in SQLite.
+## Sample document walkthrough
 
-## Security controls and limitations
+All four demonstration documents are fictional and contain no customer, banking, or personal data.
 
-- The API binds to loopback. Helmet sets security headers, responses are marked `no-store`, and the API rejects unexpected browser origins and hostnames. The default origin allowlist is limited to loopback Vite dev and preview ports. Set `CORS_ALLOWED_ORIGINS` to a comma-separated list of exact HTTP or HTTPS origins if you change the frontend URL. CORS and hostname checks do not authenticate API callers.
-- The API allows 120 requests per minute per IP and 12 analysis requests per minute per IP. Equivalent in-flight analyses share a duplicate check across both analysis routes. These controls are in-process and reset on restart. A reverse proxy can group clients under the same IP. Intentional reruns after completion are supported.
-- Uploads are restricted to 10 files, 10 MiB each, with a 102 MiB cap on the multipart request. Filenames are sanitized and never used as filesystem paths. Temporary files use a private random directory and are removed after processing or request failure. An abrupt process stop can leave temporary files. The parsers run in the application process without malware scanning or isolation.
-- The frontend renders filenames, quotations, and AI output as plain React text. Instructions are separated from untrusted document content in OpenAI requests. The model has no tools, and Zod and source checks constrain what can be reported as verified. Prompt injection and misleading interpretations can still occur. Treat model output as untrusted and inspect the sources.
-- The OpenAI key is read only by the backend, and Vite exposes no client environment variables. Mock mode sends no document excerpts to OpenAI. OpenAI mode sends bounded source excerpts to an external provider and should be enabled only for approved data.
-- This is a local assessment app. It has no authentication, user isolation, built-in TLS, or access controls for documents and reports. SQLite is not encrypted at rest. Logical deletion and SQLite's secure-delete setting do not erase backups, clipboard contents, or external copies.
+| File | What it demonstrates |
+| --- | --- |
+| [application-form.pdf](sample-documents/application-form.pdf) | Text-based form for Alder Quill Systems Ltd with registration, address, licence, revenue and application date |
+| [supporting-details.txt](sample-documents/supporting-details.txt) | Different company name, registration and address, with the licence field omitted |
+| [financial-report.csv](sample-documents/financial-report.csv) | Revenue of `$405,000` versus `$420,000` in the PDF, plus expenses, assets and liabilities |
+| [invalid-document.txt](sample-documents/invalid-document.txt) | Whitespace-only TXT that fails extraction while the other files can succeed |
+
+1. Start the app in mock mode and drop all four files into the upload area.
+2. Verify that the first three are ready and the whitespace-only file has an extraction error.
+3. Select the three valid files and run the instruction shown in the API example.
+4. Open **Comparison Table** and **Discrepancies** to review the conflicting company fields and revenue. Open **Missing Information** to see the missing licence finding for the supporting TXT. Expand the source quotations and use **Copy Results** to inspect the complete report.
+
+## Automated testing
+
+```sh
+npm test
+npm run typecheck
+npm run lint
+npm run build
+```
+
+Vitest runs the suite and Supertest exercises Express against isolated SQLite databases. Tests cover extraction, rejected files, chunk limits and provenance, assessment-sample discrepancies and missing fields, analysis request validation, and structured provider output with citation checks. They also cover API safeguards and document cleanup. Tests use mock or stubbed providers and require no OpenAI credentials.
+
+## Known limitations and security considerations
+
+- Mock mode uses keyword ranking and field patterns. It can miss synonyms, complex comparisons, and implicit facts. Selected context can omit relevant evidence. Missing-information findings describe the reviewed evidence rather than total absence.
+- Image-only PDF pages require OCR, which is outside the current scope. Parsing and analysis run within the API request, with no background job queue.
+- The API binds to loopback, uses Helmet and `Cache-Control: no-store`, checks allowed origins and hosts, and rate-limits requests per IP in memory. Equivalent in-flight analyses are rejected. These controls reset on restart and provide no user authentication or tenancy.
+- Temporary upload names are generated independently of supplied filenames. Parsing runs in the API process without malware scanning or isolation. An abrupt process exit can leave temporary files.
+- React renders source text and AI output as plain text. The OpenAI adapter separates the user instruction from untrusted source content and gives the model no tools. Prompt injection and misleading interpretations remain possible despite schema and citation checks.
+- Vite exposes no client environment variables. OpenAI mode sends bounded excerpts to an external provider. Use only approved data. The local database is unencrypted, and removal cannot erase backups, clipboard copies, or externally submitted data. The app ships without authentication, built-in TLS, or access controls for reports.
+
+## Productionisation strategy
+
+The following are proposed improvements.
+
+| Improvement | Implementation direction |
+| --- | --- |
+| Authentication and authorisation | Integrate an OIDC identity provider and enforce role- and resource-based access on API routes. Terminate TLS at a managed edge. |
+| Tenant isolation | Scope every document, report and job to a tenant. Enforce ownership in queries and use database row-level security as a second boundary. |
+| PostgreSQL | Introduce versioned migrations and pooled connections. Keep foreign keys and transactional deletion, and add tested backups and recovery. |
+| Encrypted object storage | Store originals in private, tenant-scoped buckets with managed encryption keys, retention rules, and access-checked, short-lived download URLs. |
+| Background workers and OCR | Queue uploads and analyses idempotently, isolate parsers, add malware scanning, retries and job status, and run OCR on image-only pages while retaining page coordinates and confidence. |
+| Retrieval-based analysis | Add tenant-filtered keyword and vector retrieval. Rank evidence per document, evaluate coverage with labelled samples, and validate citations against stored sources. |
+| Monitoring | Track latency, queue depth, parser failures, AI cost, and citation coverage. Use correlation IDs and exclude raw document content and credentials from logs. |
+| Automated deployment | Run build, tests, and security checks in CI. Deploy immutable builds through staging with secret management, migration checks, smoke tests, and rollback. |
+
+## AI development tools used
+
+**Candidate confirmation required.** OpenAI Codex assisted with implementation, tests, sample preparation, documentation, and verification in this workspace. The app itself supports a deterministic mock provider and optional OpenAI runtime analysis. Before submission, the candidate should confirm this disclosure, add any other tools they used, and describe the changes or outputs they personally reviewed.
+
+## Candidate's architectural and implementation decisions
+
+**Candidate confirmation required.** This table records decisions visible in the code. The candidate should confirm which decisions they made or adopted and add their own reasoning, alternatives, and trade-offs.
+
+| Decision in the implementation | Rationale to review |
+| --- | --- |
+| npm workspaces with a shared TypeScript and Zod contract | Use one repository and a common input contract across the UI and API. |
+| SQLite with chunk and report repositories | Keep local setup small while preserving provenance and transactional writes. |
+| Separate extraction and comparison stages | Preserve per-document evidence through extraction and limit cross-document comparison to verified facts. |
+| Deterministic mock provider behind the same interface as OpenAI | Make the demo and regression checks reproducible without credentials. |
+| Synchronous, bounded request flow | Keep the assessment easy to run locally. Longer workloads motivate a queue and isolated workers. |

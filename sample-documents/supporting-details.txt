@@ -1,0 +1,6 @@
+Supporting company details
+Fictional sample for testing.
+
+Company Name: Alder Quill Services Ltd
+Registration Number: FICT-AQ-009913
+Address: 29 Compass Way, Example Borough, EX0 0ZZ

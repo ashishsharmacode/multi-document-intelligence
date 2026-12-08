@@ -2,7 +2,8 @@ import { readFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import request from 'supertest'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { maxUploadBytes } from '@workbench/shared'
+import { maxInstructionLength, maxUploadBytes } from '@workbench/shared'
+import type { AnalysisResult, UploadResponse } from '@workbench/shared'
 import { createApp } from './app.js'
 
 let database: DatabaseSync
@@ -21,6 +22,68 @@ function upload(name: string, body: Buffer) {
 }
 
 describe('document analysis API', () => {
+  it('finds meaningful discrepancies in the assessment samples and identifies their source locations', async () => {
+    const names = ['application-form.pdf', 'supporting-details.txt', 'financial-report.csv', 'invalid-document.txt']
+    const batch = request(app).post('/api/documents/upload')
+    for (const name of names) {
+      const fixture = await readFile(new URL(`../../sample-documents/${name}`, import.meta.url))
+      batch.attach('files', fixture, name)
+    }
+    const uploaded: UploadResponse = (await batch.expect(200)).body
+    expect(uploaded.results).toMatchObject([
+      { name: names[0], status: 'processed', document: { type: 'pdf', chunkCount: expect.any(Number) } },
+      { name: names[1], status: 'processed', document: { type: 'txt', chunkCount: expect.any(Number) } },
+      { name: names[2], status: 'processed', document: { type: 'csv', chunkCount: 2 } },
+      { name: names[3], status: 'failed', error: expect.stringMatching(/empty|extractable/i) },
+    ])
+    const documents = uploaded.results.filter(result => result.status === 'processed').map(result => result.document)
+    const [application, supporting, financial] = documents
+    await request(app).get('/api/documents').expect(200, [...documents].reverse())
+
+    const result: AnalysisResult = (await request(app).post('/api/analyses').send({
+      documentIds: documents.map(document => document.id),
+      instruction: 'Compare company names, registration numbers, addresses and revenue. Flag missing licence information.',
+    }).expect(201)).body
+    expect(result.mode).toBe('mock')
+    expect(result.comparisonTable).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        field: 'Company Name', relationship: 'difference', verification: 'verified',
+        values: [
+          expect.objectContaining({ documentId: application.id, value: 'Alder Quill Systems Ltd' }),
+          expect.objectContaining({ documentId: supporting.id, value: 'Alder Quill Services Ltd' }),
+        ],
+      }),
+      expect.objectContaining({
+        field: 'Revenue', relationship: 'difference', verification: 'verified',
+        values: [
+          expect.objectContaining({ documentId: application.id, value: '$420,000' }),
+          expect.objectContaining({ documentId: financial.id, value: '$405,000' }),
+        ],
+      }),
+    ]))
+    expect(result.discrepancies).toEqual(expect.arrayContaining([
+      expect.objectContaining({ text: expect.stringContaining('Registration Number'), verification: 'verified' }),
+      expect.objectContaining({ text: expect.stringContaining('Address'), verification: 'verified' }),
+    ]))
+    expect(result.missingInformation).toEqual(expect.arrayContaining([
+      expect.objectContaining({ documentId: supporting.id, text: expect.stringContaining('Licence Number') }),
+    ]))
+    expect(result.sources).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        documentId: application.id, filename: application.name, reference: { kind: 'page', number: 1 },
+        quote: expect.stringContaining('DEMO-LIC-4917'),
+      }),
+      expect.objectContaining({
+        documentId: supporting.id, filename: supporting.name, reference: { kind: 'line', number: 5 },
+        quote: expect.stringContaining('FICT-AQ-009913'),
+      }),
+      expect.objectContaining({
+        documentId: financial.id, filename: financial.name, reference: { kind: 'row', number: 2 },
+        quote: expect.stringContaining('$405,000'),
+      }),
+    ]))
+  })
+
   it('uploads and analyzes PDF, TXT and CSV using repeatable mock results', async () => {
     const names = ['project-brief.txt', 'milestones.csv', 'review.pdf']
     const batch = request(app).post('/api/documents/upload')
@@ -166,7 +229,17 @@ describe('document analysis API', () => {
     expect(next.body.id).not.toBe(id)
   })
 
-  it('distinguishes invalid questions from missing documents', async () => {
+  it('distinguishes invalid analysis payloads from missing documents', async () => {
+    const invalidRequests = [
+      { documentIds: [], instruction: 'Compare addresses.' },
+      { documentIds: [1], instruction: '   ' },
+      { documentIds: ['1'], instruction: 'Compare addresses.' },
+      { documentIds: [1], instruction: 'a'.repeat(maxInstructionLength + 1) },
+    ]
+    for (const body of invalidRequests) {
+      await request(app).post('/api/analyses').send(body).expect(400)
+    }
+    await request(app).post('/api/analyses').send({ documentIds: [1], instruction: 'Compare addresses.' }).expect(404)
     await request(app).post('/api/analysis').send({ documentIds: [], question: '' }).expect(400)
     await request(app).post('/api/analysis').send({ documentIds: [2], question: 'What changed?' }).expect(404)
   })
