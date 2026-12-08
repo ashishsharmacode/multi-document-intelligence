@@ -147,7 +147,7 @@ describe('document analysis API', () => {
     }
   })
 
-  it('removes a document and its chunks while keeping saved report evidence', async () => {
+  it('removes a document, its chunks and reports that used it', async () => {
     const uploaded = await upload('document.txt', Buffer.from('Owner: Casey')).expect(201)
     const id: number = uploaded.body.id
     const analysis = await request(app).post('/api/analyses')
@@ -160,7 +160,8 @@ describe('document analysis API', () => {
     await request(app).post('/api/analyses')
       .send({ documentIds: [id], instruction: 'Extract the owner.' }).expect(404)
     expect(database.prepare('SELECT count(*) AS chunks FROM document_chunks WHERE document_id = ?').get(id)?.chunks).toBe(0)
-    await request(app).get(`/api/analyses/${analysis.body.id}`).expect(200, analysis.body)
+    await request(app).get(`/api/analyses/${analysis.body.id}`).expect(404)
+    expect(database.prepare('SELECT count(*) AS links FROM analysis_documents WHERE analysis_id = ?').get(analysis.body.id)?.links).toBe(0)
     const next = await upload('replacement.txt', Buffer.from('Owner: Jordan')).expect(201)
     expect(next.body.id).not.toBe(id)
   })

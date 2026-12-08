@@ -1,6 +1,6 @@
-import { StrictMode, useEffect, useState } from 'react'
+import { StrictMode, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
-import { maxSelectedDocuments, maxUploadFiles } from '@workbench/shared'
+import { analysisRequest, maxSelectedDocuments, maxUploadFiles, uploadMetadata } from '@workbench/shared'
 import type { AiMode, AnalysisResult, DocumentSummary } from '@workbench/shared'
 import { api, errorMessage } from './api.js'
 import { AnalysisReport, ReportPlaceholder } from './AnalysisReport.js'
@@ -28,6 +28,7 @@ function Workbench() {
   const [analysisError, setAnalysisError] = useState('')
   const [loadAttempt, setLoadAttempt] = useState(0)
   const [notice, setNotice] = useState('')
+  const analysisPending = useRef(false)
   const busy = loading || uploading || analyzing || removing !== null
 
   useEffect(() => {
@@ -56,26 +57,32 @@ function Workbench() {
       setUploadError(`Choose at most ${maxUploadFiles} files per upload.`)
       return
     }
-    const pending: UploadItem[] = files.map((file, index) => ({
-      key: `${index}:${file.name}`, name: file.name, size: file.size,
-    }))
+    const pending: UploadItem[] = files.map((file, index) => {
+      const validation = uploadMetadata(file.name.trim(), file.type, file.size)
+      return { key: `${index}:${file.name}`, name: file.name, size: file.size,
+        error: 'error' in validation ? validation.error : undefined }
+    })
+    const accepted = files.filter((_file, index) => !pending[index].error)
     setUploads(pending)
+    if (!accepted.length) return
     setUploading(true)
     try {
-      const { results } = await api.upload(files)
+      const { results } = await api.upload(accepted)
       const ready = results.filter(item => item.status === 'processed')
       const ids = ready.map(item => item.document.id)
       setDocuments(current => [...ready.map(item => item.document).reverse(), ...current])
       setSelected(current => [...current, ...ids].slice(0, maxSelectedDocuments))
       setWarnings(current => ({ ...current, ...Object.fromEntries(ready.map(item => [item.document.id, item.warnings])) }))
-      setUploads(pending.flatMap((item, index) => {
-        const result = results[index]
+      const returned = results.values()
+      setUploads(pending.flatMap(item => {
+        if (item.error) return [item]
+        const result = returned.next().value
         if (result?.status === 'processed') return []
         return [{ ...item, name: result?.name || item.name, error: result?.error ?? 'No processing result was returned.' }]
       }))
       setNotice(`Processed ${ready.length} of ${files.length} files.`)
     } catch (error) {
-      setUploads([])
+      setUploads(pending.filter(item => item.error))
       setUploadError(errorMessage(error, 'Upload failed.'))
     } finally {
       setUploading(false)
@@ -96,7 +103,8 @@ function Workbench() {
         delete next[id]
         return next
       })
-      setNotice('Document removed.')
+      setReport(current => current?.documentSummaries.some(document => document.documentId === id) ? undefined : current)
+      setNotice('Document and associated reports removed.')
     } catch (error) {
       setRemoveError(errorMessage(error, 'Could not remove the document.'))
     } finally {
@@ -105,18 +113,25 @@ function Workbench() {
   }
 
   async function analyze() {
-    if (busy || !selected.length || !instruction.trim()) return
+    if (busy || analysisPending.current) return
+    const parsed = analysisRequest.safeParse({ documentIds: selected, instruction })
+    if (!parsed.success) {
+      setAnalysisError('Select 1–10 documents and enter an instruction of up to 1,000 characters.')
+      return
+    }
+    analysisPending.current = true
     setAnalysisError('')
     setAnalyzing(true)
     setNotice('')
     try {
-      const result = await api.analyze({ documentIds: selected, instruction: instruction.trim() })
+      const result = await api.analyze(parsed.data)
       setReport(result)
       setMode(result.mode)
       setNotice('Analysis complete. Your report is ready.')
     } catch (error) {
       setAnalysisError(errorMessage(error, 'Analysis failed.'))
     } finally {
+      analysisPending.current = false
       setAnalyzing(false)
     }
   }

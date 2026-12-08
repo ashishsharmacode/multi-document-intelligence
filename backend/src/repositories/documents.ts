@@ -1,10 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite'
+import { documentMimeTypes } from '@workbench/shared'
 import type { DocumentChunk, DocumentSummary, DocumentType } from '@workbench/shared'
 import type { AnalysisChunk } from '../ai-providers/provider.js'
-
-export const mimeTypes = {
-  pdf: 'application/pdf', txt: 'text/plain', csv: 'text/csv',
-} satisfies Record<DocumentType, string>
 
 const summaryColumns = `
   id, name, type, mime_type AS mimeType, size_bytes AS sizeBytes,
@@ -14,6 +11,7 @@ const summaryColumns = `
 export function createDocumentRepository(db: DatabaseSync) {
   db.exec(`
     PRAGMA foreign_keys = ON;
+    PRAGMA secure_delete = ON;
     CREATE TABLE IF NOT EXISTS documents (
       id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, text TEXT NOT NULL
     );
@@ -30,13 +28,15 @@ export function createDocumentRepository(db: DatabaseSync) {
   if (!columns.includes('mime_type')) {
     db.exec(`ALTER TABLE documents ADD COLUMN mime_type TEXT NOT NULL DEFAULT 'application/octet-stream'`)
     const update = db.prepare('UPDATE documents SET mime_type = ? WHERE type = ?')
-    for (const [type, mime] of Object.entries(mimeTypes)) update.run(mime, type)
+    for (const [type, mime] of Object.entries(documentMimeTypes)) update.run(mime, type)
   }
   if (!columns.includes('size_bytes')) db.exec('ALTER TABLE documents ADD COLUMN size_bytes INTEGER')
 
   if (!columns.includes('removed_at')) db.exec('ALTER TABLE documents ADD COLUMN removed_at TEXT')
 
-  const remove = db.prepare("UPDATE documents SET removed_at = CURRENT_TIMESTAMP, text = '' WHERE id = ? AND removed_at IS NULL")
+  const remove = db.prepare(`UPDATE documents SET removed_at = CURRENT_TIMESTAMP,
+    name = '', text = '', mime_type = 'application/octet-stream', size_bytes = NULL
+    WHERE id = ? AND removed_at IS NULL`)
   const removeChunks = db.prepare('DELETE FROM document_chunks WHERE document_id = ?')
   const insert = db.prepare("INSERT INTO documents (name, type, text, mime_type, size_bytes) VALUES (?, ?, '', ?, ?)")
   const insertChunk = db.prepare(`
@@ -49,11 +49,14 @@ export function createDocumentRepository(db: DatabaseSync) {
 
   return {
     list: () => list.all() as unknown as DocumentSummary[],
-    remove(id: number): boolean {
+    remove(id: number, removeReports: (documentId: number) => void): boolean {
       db.exec('BEGIN')
       try {
         const { changes } = remove.run(id)
-        if (changes) removeChunks.run(id)
+        if (changes) {
+          removeChunks.run(id)
+          removeReports(id)
+        }
         db.exec('COMMIT')
         return Boolean(changes)
       } catch (error) {
@@ -81,7 +84,7 @@ export function createDocumentRepository(db: DatabaseSync) {
       return { id, filename: row.name, chunks, legacy: Boolean(row.text && !row.chunkCount) }
     },
     save(name: string, type: DocumentType, sizeBytes: number, chunks: DocumentChunk[]): DocumentSummary {
-      const mimeType = mimeTypes[type]
+      const mimeType = documentMimeTypes[type]
       db.exec('BEGIN')
       try {
         const id = Number(insert.run(name, type, mimeType, sizeBytes).lastInsertRowid)

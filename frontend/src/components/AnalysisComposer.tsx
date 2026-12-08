@@ -1,3 +1,4 @@
+import { maxInstructionLength } from '@workbench/shared'
 import type { FormEvent } from 'react'
 import { ErrorNotice, Spinner } from './Status.js'
 
@@ -30,10 +31,10 @@ export function AnalysisComposer({ instruction, selectedCount, disabled, analyzi
       <form onSubmit={submit} className="mt-5">
         <div className="flex items-baseline justify-between gap-2">
           <label htmlFor="instruction" className="text-sm font-semibold">Analysis instruction</label>
-          <span id="instruction-limit" className="text-xs tabular-nums text-slate-600">{instruction.length} / 1,000</span>
+          <span id="instruction-limit" className="text-xs tabular-nums text-slate-600">{instruction.length} / {maxInstructionLength.toLocaleString('en-US')}</span>
         </div>
         <textarea
-          id="instruction" rows={5} maxLength={1000} required value={instruction}
+          id="instruction" rows={5} maxLength={maxInstructionLength} required value={instruction}
           disabled={analyzing} aria-describedby="instruction-limit"
           onChange={event => onChange(event.currentTarget.value)}
           className="mt-2 block min-h-35 w-full resize-y rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-3 text-sm leading-relaxed placeholder:text-slate-500"

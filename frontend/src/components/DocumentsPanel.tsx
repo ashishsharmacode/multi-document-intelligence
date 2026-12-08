@@ -115,7 +115,7 @@ export function DocumentsPanel({
                 </div>
                 {confirming === document.id && (
                   <div className="mt-2 rounded-lg bg-slate-50 p-2.5">
-                    <p className="text-xs text-slate-700">Remove this document from the workspace? Saved reports keep their citations.</p>
+                    <p className="text-xs text-slate-700">Remove this document from the workspace? Reports that used it will also be removed.</p>
                     <div className="mt-1 flex gap-3">
                       <button className="text-button min-h-8 text-rose-800" type="button" disabled={disabled} onClick={() => {
                         setConfirming(null)
