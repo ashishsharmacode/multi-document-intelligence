@@ -1,8 +1,8 @@
 import { StrictMode, useEffect, useState } from 'react'
 import type { FormEvent } from 'react'
 import { createRoot } from 'react-dom/client'
-import { maxSelectedDocuments, maxUploadBytes } from '@workbench/shared'
-import type { AnalysisResult, DocumentSummary } from '@workbench/shared'
+import { maxSelectedDocuments, maxUploadFiles } from '@workbench/shared'
+import type { AnalysisResult, DocumentSummary, UploadResponse } from '@workbench/shared'
 import './style.css'
 
 async function api<T>(path: string, options?: RequestInit): Promise<T> {
@@ -20,6 +20,7 @@ function Workbench() {
   const [question, setQuestion] = useState('')
   const [result, setResult] = useState<AnalysisResult>()
   const [error, setError] = useState('')
+  const [uploadNotice, setUploadNotice] = useState('')
   const [busy, setBusy] = useState<'loading' | 'uploading' | 'analyzing' | null>('loading')
 
   useEffect(() => {
@@ -36,25 +37,31 @@ function Workbench() {
   }, [])
 
   async function upload(files: File[]) {
-    setBusy('uploading')
     setError('')
-    const failures: string[] = []
-    for (const file of files) {
-      try {
-        if (file.size > maxUploadBytes) throw new Error('File exceeds 5 MiB.')
-        const document = await api<DocumentSummary>(`documents?${new URLSearchParams({ name: file.name })}`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/octet-stream' },
-          body: file,
-        })
-        setDocuments(current => [document, ...current])
-        setSelected(current => current.length < maxSelectedDocuments ? [...current, document.id] : current)
-      } catch (error) {
-        failures.push(`${file.name} — ${error instanceof Error ? error.message : 'Upload failed.'}`)
-      }
+    setUploadNotice('')
+    if (files.length > maxUploadFiles) {
+      setError(`Choose at most ${maxUploadFiles} files per upload.`)
+      return
     }
-    setError(failures.join('\n'))
-    setBusy(null)
+
+    setBusy('uploading')
+    const body = new FormData()
+    for (const file of files) body.append('files', file)
+    try {
+      const { results } = await api<UploadResponse>('documents/upload', { method: 'POST', body })
+      const processed = results.filter(result => result.status === 'processed')
+      const failed = results.filter(result => result.status === 'failed')
+      const documents = processed.map(result => result.document)
+      const warnings = processed.flatMap(result => result.warnings.map(warning => `${result.name} — ${warning}`))
+      setDocuments(current => [...documents].reverse().concat(current))
+      setSelected(current => [...current, ...documents.map(document => document.id)].slice(0, maxSelectedDocuments))
+      setError(failed.map(result => `${result.name || 'Unnamed file'} — ${result.error}`).join('\n'))
+      setUploadNotice([`Processed ${processed.length} of ${results.length} files.`, ...warnings].join('\n'))
+    } catch (error) {
+      setError(error instanceof Error ? error.message : 'Upload failed.')
+    } finally {
+      setBusy(null)
+    }
   }
 
   async function analyze(event: FormEvent<HTMLFormElement>) {
@@ -102,7 +109,8 @@ function Workbench() {
               if (files.length) void upload(files)
             }}
           />
-          <p id="file-limits" className="mt-2 text-sm text-stone-600">PDF, TXT or CSV · 5 MiB per file</p>
+          <p id="file-limits" className="mt-2 text-sm text-stone-600">PDF, TXT or CSV · Up to 10 files, 10 MiB each</p>
+          {uploadNotice && <p role="status" className="mt-3 whitespace-pre-line text-sm text-stone-700">{uploadNotice}</p>}
           <p className="mt-6 text-sm font-semibold">{selected.length} of {maxSelectedDocuments} selected</p>
           {documents.length === 0 && busy === null && <p className="mt-2 text-sm text-stone-600">No documents uploaded yet.</p>}
           <ul className="mt-2 divide-y divide-stone-200">

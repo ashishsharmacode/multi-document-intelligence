@@ -23,16 +23,29 @@ function upload(name: string, body: Buffer) {
 describe('document analysis API', () => {
   it('uploads and analyzes PDF, TXT and CSV using repeatable mock results', async () => {
     const names = ['project-brief.txt', 'milestones.csv', 'review.pdf']
-    const documents = []
+    const batch = request(app).post('/api/documents/upload')
     for (const name of names) {
       const sample = await readFile(new URL(`../../sample-documents/${name}`, import.meta.url))
-      const response = await upload(name, sample).expect(201)
-      documents.push(response.body)
+      batch.attach('files', sample, name)
     }
+    const response = await batch.expect(200)
+    expect(response.body.results.map((result: { status: string }) => result.status)).toEqual(
+      ['processed', 'processed', 'processed'],
+    )
+    const documents = response.body.results.map((result: { document: { id: number } }) => result.document)
+    const references = database.prepare(`
+      SELECT DISTINCT reference_kind, reference_number
+      FROM document_chunks ORDER BY reference_kind, reference_number
+    `).all()
+    expect(references).toEqual([
+      ...[1, 2, 3].map(number => ({ reference_kind: 'line', reference_number: number })),
+      { reference_kind: 'page', reference_number: 1 },
+      ...[1, 2, 3].map(number => ({ reference_kind: 'row', reference_number: number })),
+    ])
     const list = await request(app).get('/api/documents').expect(200)
     expect(list.body).toEqual([...documents].reverse())
 
-    const query = { documentIds: documents.map(document => document.id), question: 'When is the review milestone?' }
+    const query = { documentIds: documents.map((document: { id: number }) => document.id), question: 'When is the review milestone?' }
     const first = await request(app).post('/api/analysis').send(query).expect(200)
     const second = await request(app).post('/api/analysis').send(query).expect(200)
     expect(first.body).toEqual(second.body)
@@ -47,6 +60,83 @@ describe('document analysis API', () => {
     await upload('test.pdf', Buffer.from('invalid PDF')).expect(422)
     await upload('test.txt', Buffer.alloc(maxUploadBytes + 1)).expect(413)
     await request(app).get('/api/documents').expect(200, [])
+  })
+
+  it('reports failures independently and stores only successful files', async () => {
+    const sample = await readFile(new URL('../../sample-documents/review.pdf', import.meta.url))
+    const scanned = Buffer.from(sample)
+    const streamStart = scanned.indexOf('stream\n') + 'stream\n'.length
+    scanned.fill(0x20, streamStart, scanned.indexOf('\nendstream', streamStart))
+    const response = await request(app).post('/api/documents/upload')
+      .attach('files', Buffer.alloc(maxUploadBytes + 1), 'oversized.txt')
+      .attach('files', Buffer.from('ok'), { filename: 'mismatch.txt', contentType: 'application/pdf' })
+      .attach('files', Buffer.from('abc'), 'unsupported.exe')
+      .attach('files', Buffer.from('%PDF-1.4'), 'corrupt.pdf')
+      .attach('files', scanned, 'scanned.pdf')
+      .attach('files', Buffer.from('a,b\n"invalid'), 'broken.csv')
+      .attach('files', Buffer.from([0xff]), 'binary.txt')
+      .attach('files', Buffer.alloc(0), 'empty.txt')
+      .attach('files', Buffer.from('a,b\n"within\nfield",valid'), 'valid.csv')
+      .attach('files', sample, 'disguised.txt')
+      .expect(200)
+
+    expect(response.body.results).toMatchObject([
+      { name: 'oversized.txt', status: 'failed', error: expect.stringContaining('10 MiB') },
+      { name: 'mismatch.txt', status: 'failed', error: expect.stringContaining('MIME type') },
+      { name: 'unsupported.exe', status: 'failed', error: expect.stringContaining('extension') },
+      { name: 'corrupt.pdf', status: 'failed', error: expect.stringContaining('corrupt') },
+      { name: 'scanned.pdf', status: 'failed', error: expect.stringContaining('OCR') },
+      { name: 'broken.csv', status: 'failed', error: expect.stringContaining('Invalid CSV') },
+      { name: 'binary.txt', status: 'failed', error: expect.stringContaining('UTF-8') },
+      { name: 'empty.txt', status: 'failed', error: expect.stringContaining('empty') },
+      { name: 'valid.csv', status: 'processed', document: { mimeType: 'text/csv', chunkCount: 2 } },
+      { name: 'disguised.txt', status: 'failed', error: expect.stringContaining('contains PDF data') },
+    ])
+    await request(app).get('/api/documents').expect(200, [response.body.results[8].document])
+  })
+
+  it('splits long lines without losing content and explicitly rejects extraction limits', async () => {
+    const line = 'a'.repeat(1799) + '🌱' + 'b'.repeat(1000)
+    const response = await request(app).post('/api/documents/upload')
+      .attach('files', Buffer.from(`first\r\n\r\n${line}`), 'long.txt')
+      .attach('files', Buffer.from('a'.repeat(500_001)), 'too-long.txt')
+      .attach('files', Buffer.from('a\n'.repeat(2001)), 'too-many-chunks.txt')
+      .expect(200)
+
+    expect(response.body.results).toMatchObject([
+      { status: 'processed', document: { chunkCount: 3 } },
+      { status: 'failed', error: expect.stringContaining('500,000-character') },
+      { status: 'failed', error: expect.stringContaining('2,000-chunk') },
+    ])
+    const chunks = database.prepare(`
+      SELECT content FROM document_chunks WHERE reference_number = 3 ORDER BY chunk_index
+    `).all()
+    expect(chunks.map(chunk => chunk.content)).toEqual([line.slice(0, 1799), line.slice(1799)])
+  })
+
+  it('rejects batches of more than ten files before processing any', async () => {
+    const batch = request(app).post('/api/documents/upload')
+    for (let i = 0; i < 11; i++) batch.attach('files', Buffer.from('text'), `${i}.txt`)
+    await batch.expect(413)
+    await request(app).get('/api/documents').expect(200, [])
+  })
+
+  it('preserves analysis of documents from the original database schema', async () => {
+    const legacy = new DatabaseSync(':memory:')
+    try {
+      legacy.exec(`
+        CREATE TABLE documents (id INTEGER PRIMARY KEY, name TEXT NOT NULL, type TEXT NOT NULL, text TEXT NOT NULL);
+        INSERT INTO documents VALUES (1, 'existing.txt', 'txt', 'The existing text.');
+      `)
+      const original = request(createApp(legacy))
+      const list = await original.get('/api/documents').expect(200)
+      expect(list.body[0]).toMatchObject({ mimeType: 'text/plain', sizeBytes: null, chunkCount: 0 })
+      const response = await original.post('/api/analysis')
+        .send({ documentIds: [1], question: 'What text exists?' }).expect(200)
+      expect(response.body.answer).toContain('The existing text.')
+    } finally {
+      legacy.close()
+    }
   })
 
   it('distinguishes invalid questions from missing documents', async () => {
